@@ -1,0 +1,18 @@
+# --- Web ---
+fastapi>=0.110
+uvicorn[standard]>=0.29
+
+# --- Agent / graph ---
+langgraph>=0.2.0
+langchain-core>=0.3.0
+
+# --- LLM: Google Gemini (free-tier Flash) ---
+langchain-google-genai>=2.0.0
+
+# --- Optional cross-provider fallback (OpenAI-compatible: Groq / OpenRouter) ---
+# Only used when FALLBACK_* env vars are set; safe to leave installed.
+langchain-openai>=0.2.0
+
+# --- Models / config ---
+pydantic>=2.6
+python-dotenv>=1.0
