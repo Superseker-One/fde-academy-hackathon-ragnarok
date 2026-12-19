@@ -5,8 +5,8 @@
 | Name | Responsibility |
 | --- | --- |
 | Hanu Sravanth | Architecture |
-| Pushpak | Merge coordination, orchestration, and core functionality |
-| Sabbarish | Data ingestion |
+| Pushpak V | Merge coordination, orchestration, and core functionality |
+| Shabarish S | Data ingestion |
 | Bharath | UI and MCP server |
 
 ## Reference repositories
