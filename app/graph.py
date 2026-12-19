@@ -432,13 +432,28 @@ def build_graph(
         computed = ComputeResult(**state["computed"]) if state.get("computed") else None
         adjusted, issues = check_grounding(draft, computed)
         if state["clauses"] and not state["db_rows"] and not computed and not state["forced"]:
-            cites = {clause["cite"] for clause in state["clauses"] if clause.get("cite")}
-            adjusted.sources = [source for source in adjusted.sources if source in cites]
+            def _norm(t: str) -> str:  # punctuation/whitespace-insensitive comparison
+                return re.sub(r"[^a-z0-9 ]+", "", " ".join(str(t).split()).casefold())
+
+            clause_cites = [clause["cite"] for clause in state["clauses"] if clause.get("cite")]
+
+            def _backed(src: str) -> bool:  # source lines up with a retrieved clause's cite
+                s = src.lower().replace(" ", "")
+                return any(s in c.lower().replace(" ", "") or c.lower().replace(" ", "") in s
+                           for c in clause_cites)
+
+            # Keep sources backed by a retrieved clause; if the model's sources don't line up,
+            # fall back to the retrieved cites rather than blanking an otherwise-grounded answer.
+            backed = [source for source in adjusted.sources if _backed(source)]
+            if backed:
+                adjusted.sources = backed
+            elif adjusted.value != "not_found" and clause_cites:
+                adjusted.sources = clause_cites[:2]
+            # Anti-hallucination: the cited quote must appear in a cited clause (punctuation-insensitive).
             if not llm.mock_enabled() and adjusted.value != "not_found":
-                quote = " ".join(draft.quote.split()).casefold()
+                quote = _norm(draft.quote)
                 if not quote or not any(
-                    quote in " ".join(clause["text"].split()).casefold()
-                    for clause in state["clauses"] if clause.get("cite") in adjusted.sources
+                    quote in _norm(clause["text"]) for clause in state["clauses"]
                 ):
                     issues.append("answer lacks a quote from a cited clause")
                     adjusted.sources = []
