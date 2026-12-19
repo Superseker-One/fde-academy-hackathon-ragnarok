@@ -13,7 +13,6 @@ Design goals (see DECISIONS.md):
 from __future__ import annotations
 
 import os
-from functools import lru_cache
 from typing import Type
 
 from langchain_core.language_models import BaseChatModel
@@ -33,9 +32,8 @@ def _gemini(model: str) -> BaseChatModel:
     )
 
 
-@lru_cache(maxsize=1)
-def _fallback_base() -> BaseChatModel | None:
-    """OpenAI-compatible fallback, or None when not configured."""
+def _openrouter() -> BaseChatModel | None:
+    """OpenAI-compatible OpenRouter client, or None when not configured."""
     base = os.environ.get("FALLBACK_BASE_URL")
     model = os.environ.get("FALLBACK_MODEL")
     key = os.environ.get("FALLBACK_API_KEY")
@@ -43,16 +41,30 @@ def _fallback_base() -> BaseChatModel | None:
         return None
     from langchain_openai import ChatOpenAI
 
-    return ChatOpenAI(base_url=base, model=model, api_key=key, temperature=0, timeout=40)
+    return ChatOpenAI(base_url=base, model=model, api_key=key, temperature=0, timeout=60)
+
+
+def _primary_secondary(model_id: str) -> tuple[BaseChatModel | None, BaseChatModel | None]:
+    """Return (primary, secondary) per LLM_PRIMARY ("gemini" default, or "openrouter").
+    The other provider becomes the fallback when it is configured."""
+    prefer_or = os.environ.get("LLM_PRIMARY", "gemini").strip().lower() == "openrouter"
+    openrouter = _openrouter()
+    gemini = _gemini(model_id) if os.environ.get("GOOGLE_API_KEY") else None
+    if prefer_or and openrouter is not None:
+        return openrouter, gemini
+    return (gemini or openrouter), (openrouter if gemini is not None else None)
 
 
 def _structured_with_fallback(model_id: str, schema: Type[BaseModel]):
-    """Return a runnable that emits `schema`, backed by the fallback if present."""
-    primary = _gemini(model_id).with_structured_output(schema)
-    fb = _fallback_base()
-    if fb is not None:
-        return primary.with_fallbacks([fb.with_structured_output(schema)])
-    return primary
+    """Return a runnable that emits `schema`, from the preferred provider, backed by the
+    other provider when it is configured."""
+    primary, secondary = _primary_secondary(model_id)
+    if primary is None:
+        raise RuntimeError("No LLM provider configured: set GOOGLE_API_KEY or FALLBACK_*.")
+    prim = primary.with_structured_output(schema)
+    if secondary is not None:
+        return prim.with_fallbacks([secondary.with_structured_output(schema)])
+    return prim
 
 
 def lite_structured(schema: Type[BaseModel]):

@@ -99,6 +99,22 @@ class ClaimsDB:
         )
         return rows[0]["n"] if rows else 0
 
+    def count_by_status(self, status: str) -> int:
+        rows = self.select(
+            "SELECT COUNT(*) AS n FROM claims WHERE lower(status) = lower(?)", (status,)
+        )
+        return rows[0]["n"] if rows else 0
+
+    def prior_claims_in_year(self, policy_no: str, start_date: str, before_loss_date: str) -> int:
+        """Claims on the same policy, in this policy year, before a given loss date.
+        Used for the Nil-Depreciation two-claims-per-year limit (B7)."""
+        rows = self.select(
+            "SELECT COUNT(*) AS n FROM claims WHERE policy_no = ? "
+            "AND loss_date < ? AND loss_date >= ?",
+            (policy_no, before_loss_date, start_date or "0000-00-00"),
+        )
+        return rows[0]["n"] if rows else 0
+
     def owner_customer_id(self, *, claim_no: str = "", policy_no: str = "") -> Optional[str]:
         """Resolve the customer who owns a claim or policy (for the authz gate)."""
         if claim_no:

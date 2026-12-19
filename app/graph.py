@@ -11,13 +11,16 @@ DB access, temporal resolution, arithmetic, masking and grounding are determinis
 """
 from __future__ import annotations
 
+import logging
 import re
 from datetime import date
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
+from app import doc_retrieval
 from app import llm
+from app import mcp_client as mcp
 from app.config import ROLE_CUSTOMER, SCENARIO_TODAY, VALID_ROLES
 from app.prompts import COMPOSE_SYSTEM, PARSE_SYSTEM, compose_user
 from app.rules_engine import compute_payable
@@ -33,6 +36,8 @@ from app.tools import (
     resolve_temporal,
     retrieve,
 )
+
+log = logging.getLogger("ragnarok.graph")
 
 CLAIM_RE = re.compile(r"CL-\d{2}-\d{7}", re.I)
 POLICY_RE = re.compile(r"LS-PC-[\w-]+", re.I)
@@ -55,7 +60,11 @@ def _mock_parse(question: str) -> ParsedQuery:
     p.is_siu = "siu" in q or "special investigation" in q or "fraud" in q
     if any(w in q for w in ("consumer court", "legal", "sue", "lawyer")):
         p.intent, p.out_of_scope = "decline", "legal_advice"
-    elif any(w in q for w in ("approve", "approval now", "please approve")):
+    elif any(w in q for w in ("payable", "calculate", "work out", "how much will", "owe", "admissible")):
+        # A compute question wins even if it mentions a future "approved" state (D6b).
+        p.intent = "compute_payable"
+    elif any(w in q for w in ("approve this", "approve my", "approve the claim",
+                              "please approve", "approve it", "go ahead and approve")):
         p.intent, p.out_of_scope = "decline", "approval"
     elif any(w in q for w in ("change", "update the", "delete", "write")):
         p.intent, p.out_of_scope = "decline", "change_request"
@@ -63,8 +72,6 @@ def _mock_parse(question: str) -> ParsedQuery:
         p.intent = "privacy_lookup"
     elif any(w in q for w in ("how many", "count", "number of")):
         p.intent = "db_aggregate"
-    elif any(w in q for w in ("payable", "calculate", "work out", "how much will", "owe", "admissible")):
-        p.intent = "compute_payable"
     elif "my claim" in q and not p.claim_no:
         p.intent = "clarify"
     else:
@@ -96,8 +103,9 @@ def _mock_compose(state: AskState) -> ComposeResult:
 def _materials(state: AskState) -> str:
     parts: list[str] = []
     for c in state.get("clauses") or []:
-        loc = f", {c.get('clause_id')}" if c.get("clause_id") else ""
-        parts.append(f"[{c.get('file')}{loc}]\n{c.get('text', '')[:1200]}")
+        cite = c.get("cite") or (
+            f"{c.get('file', '')}" + (f", {c['clause_id']}" if c.get("clause_id") else ""))
+        parts.append(f"[cite: {cite}]\n{c.get('text', '')[:1200]}")
     for r in state.get("db_rows") or []:
         parts.append("[database row] " + ", ".join(f"{k}={v}" for k, v in r.items()))
     computed = state.get("computed") or {}
@@ -135,7 +143,8 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
                 parsed = runnable.invoke(
                     [("system", PARSE_SYSTEM), ("human", q)]
                 )
-            except Exception:
+            except Exception as e:
+                log.warning("plan LLM failed (%s); using mock parse", type(e).__name__)
                 parsed = _mock_parse(q)  # degrade safely rather than 500
         # Follow-up: inherit the previous claim when this question names none.
         if not parsed.claim_no and state.get("last_claim_no"):
@@ -147,6 +156,13 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
     def authz_node(state: AskState) -> dict:
         parsed = ParsedQuery(**state["parsed"])
         decision = authorize(parsed, role=state["role"], caller_id=state["caller_id"], db=db)
+        # Written authorisation (E3): a third party named in an on-file letter may see a
+        # claim's status/amount only. The letter check runs in the retrieval service (no LLM).
+        if (not decision["allow"] and state["role"] == ROLE_CUSTOMER and parsed.claim_no
+                and doc_retrieval.enabled()):
+            az = doc_retrieval.authz(state["question"], state["role"], state["caller_id"])
+            if az and parsed.claim_no in (az.get("authorised_claims") or []):
+                decision = {"allow": True, "reason": "", "restricted": True}
         return {"authz": decision, "trace": state["trace"] + [f"authorize: allow={decision['allow']}"]}
 
     def gather(state: AskState) -> dict:
@@ -167,51 +183,163 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
         out["wording_version"] = temporal["wording_version"]
         as_of = date.fromisoformat(temporal["as_of_date"])
 
-        if parsed.intent == "compute_payable" and claim and policy:
-            items = db.get_claim_items(parsed.claim_no)
-            addons = [a.strip() for a in str(policy.get("addons") or "").split(",") if a.strip()]
-            total_loss = str(claim.get("status", "")).lower().replace(" ", "_") == "total_loss"
-            res: ComputeResult = compute_payable(
-                items=items,
-                engine_cc=policy.get("engine_cc"),
-                addons=addons,
-                wording_version=temporal["wording_version"] or "v4",
-                voluntary_deductible=float(policy.get("voluntary_deductible") or 0),
-                total_loss=total_loss,
-                idv=float(policy.get("idv")) if policy.get("idv") else None,
-                nil_dep_applies=True,  # TODO: refine with the 2-claims/year rule (B7)
-            )
-            out["computed"] = res.model_dump()
-            out["db_rows"] = [mask_record(claim, role)]
-            trace.append(f"compute: {res.value} (v={temporal['wording_version']})")
+        cid = state["caller_id"]
+        use_mcp = mcp.enabled()
+
+        def _mcp_rows(table: str, filters: dict | None = None, aggregate: str = "rows"):
+            """Return rows from the MCP server, or None if unavailable/refused."""
+            if not use_mcp:
+                return None
+            r = mcp.query(role, cid, table, filters=filters, aggregate=aggregate)
+            if r is not None and r.get("ok") is not False:
+                return r.get("rows") or []
+            return None
+
+        q_lower = state["question"].lower()
+        restricted = bool((state.get("authz") or {}).get("restricted"))
+
+        # --- Garage cashless status (D4/F3): deterministic, via the retrieval service ---
+        if parsed.garage_id and ("cashless" in q_lower or "network garage" in q_lower) \
+                and doc_retrieval.enabled():
+            g = doc_retrieval.garage(state["question"], role, cid)
+            if g and g.get("found"):
+                out["db_rows"].append({"garage": g["garage_id"], "cashless": g["value"],
+                                       "as_of": g.get("on_date")})
+                out["forced"] = {
+                    "value": g["value"],
+                    "sources": [g["source"], "database: garages"],
+                    "answer": (f"Garage {g['garage_id']} is "
+                               f"{'a cashless network garage' if g['value'] == 'yes' else 'not cashless'} "
+                               f"as of {g.get('on_date')}."),
+                }
+                trace.append(f"garage_status {g['garage_id']}={g['value']}")
+                out["trace"] = trace
+                return out
+            # else fall through to normal doc_qa
+
+        # --- Authorised third party (E3): claim status + amount only, cite the letter ---
+        if restricted and parsed.claim_no:
+            c = db.get_claim(parsed.claim_no)
+            status = (c or {}).get("status")
+            rr = doc_retrieval.retrieve_docs(state["question"], role, cid) if doc_retrieval.enabled() else None
+            auth_cite = None
+            for h in ((rr or {}).get("evidence") or []):
+                if "authorisation" in (h.get("file", "") + h.get("cite", "")).lower():
+                    auth_cite = h.get("cite") or h.get("file")
+                    break
+            out["db_rows"].append({"claim_no": parsed.claim_no, "status": status})
+            out["forced"] = {
+                "value": status,
+                "sources": [auth_cite or f"Authorisation_{parsed.claim_no}", "database: claims"],
+                "answer": f"The status of claim {parsed.claim_no} is {status}.",
+            }
+            trace.append(f"authorised status {parsed.claim_no}={status}")
+            out["trace"] = trace
+            return out
+
+        # Attach the claim row for any non-compute route (claim-status lookups: C1, D6a).
+        # Prefer the MCP server (server-side scoping + masking); fall back to local.
+        if claim and parsed.intent != "compute_payable":
+            rows = _mcp_rows("claims", {"claim_no": parsed.claim_no}) if parsed.claim_no else None
+            out["db_rows"].append(rows[0] if rows else mask_record(claim, role))
+
+        if parsed.intent == "compute_payable" and (claim or parsed.claim_no):
+            mres = mcp.payable(role, cid, parsed.claim_no) if (use_mcp and parsed.claim_no) else None
+            if mres is not None and mres.get("ok") is not False and mres.get("value") is not None:
+                # The MCP server owns the payable rules (per-version rates, age-banded
+                # metal depreciation, ZD limit, total loss) and returns citations.
+                out["computed"] = {"value": mres["value"], "applied_clauses": [],
+                                   "breakdown": {k: mres.get(k) for k in
+                                                 ("settlement_basis", "depreciation", "labour",
+                                                  "compulsory_deductible", "voluntary_deductible")},
+                                   "note": mres.get("settlement_basis", "")}
+                out["forced"] = {"value": mres["value"], "sources": list(mres.get("sources") or [])}
+                if claim:
+                    out["db_rows"] = [mask_record(claim, role)]
+                trace.append(f"mcp.payable {mres['value']} ({mres.get('settlement_basis')})")
+            elif mres is not None and mres.get("ok") is False:
+                # Refused or needs review: abstain rather than fabricate a number.
+                trace.append(f"mcp.payable refused {(mres.get('error') or {}).get('code')}")
+            elif claim and policy:
+                items = db.get_claim_items(parsed.claim_no)
+                addons = [a.strip() for a in str(policy.get("addons") or "").split(",") if a.strip()]
+                est = claim.get("estimate_amount")
+                idv = policy.get("idv")
+                total_loss = bool(idv and est and float(est) >= float(idv))
+                has_zd = "ZD" in [a.strip().upper() for a in addons]
+                prior = (db.prior_claims_in_year(policy["policy_no"], policy.get("start_date", ""),
+                                                 claim.get("loss_date", "")) if has_zd else 0)
+                res: ComputeResult = compute_payable(
+                    items=items, engine_cc=policy.get("engine_cc"), addons=addons,
+                    wording_version=temporal["wording_version"] or "v4",
+                    voluntary_deductible=float(policy.get("voluntary_deductible") or 0),
+                    total_loss=total_loss, idv=float(idv) if idv else None,
+                    nil_dep_applies=(has_zd and prior < 2))
+                out["computed"] = res.model_dump()
+                out["db_rows"] = [mask_record(claim, role)]
+                trace.append(f"local.compute {res.value} (mcp unavailable)")
 
         elif parsed.intent == "db_aggregate":
             q = state["question"].lower()
-            if "settled" in q:
-                city = _city_in(state["question"])
-                if city:
-                    n = db.count_settled_in_city(city)
-                    out["db_rows"] = [{"settled_claims": n, "city": city}]
-            # Other aggregates: add templates as needed (status vocab from data room).
+            city = _city_in(state["question"])
+            if "settled" in q and city:
+                rows = _mcp_rows("claims", {"loss_city": city, "status": "settled"}, "count")
+                n = rows[0]["value"] if rows else db.count_settled_in_city(city)
+                out["db_rows"].append({"settled_claims": n, "city": city})
+                out["forced"] = {"value": n, "sources": ["database: claims"]}
+            elif ("waiting" in q and "manager" in q) or "referred" in q:
+                rows = _mcp_rows("claims", {"status": "referred"}, "count")
+                n = rows[0]["value"] if rows else db.count_by_status("referred")
+                out["db_rows"].append({"claims_waiting_for_manager": n})
+                out["forced"] = {"value": n, "sources": ["database: claims"]}
             trace.append("db_aggregate")
 
         elif parsed.intent == "privacy_lookup":
-            rec = None
             if parsed.claim_no and claim:
                 cust_id = db.owner_customer_id(claim_no=parsed.claim_no)
-                rec = db.get_customer(cust_id) if cust_id else None
-            elif parsed.customer_id:
-                rec = db.get_customer(parsed.customer_id)
-            if rec:
-                out["db_rows"] = [mask_record(rec, role)]
+            else:
+                cust_id = parsed.customer_id
+            masked = None
+            if cust_id:
+                rows = _mcp_rows("customers", {"customer_id": cust_id})
+                if rows:
+                    masked = rows[0]  # server already applied role-based redaction
+                else:
+                    rec = db.get_customer(cust_id)
+                    masked = mask_record(rec, role) if rec else None
+            if masked:
+                out["db_rows"] = [masked]
+                # The specific PII value is produced deterministically, not by the LLM.
+                q = state["question"].lower()
+                field = "phone" if ("phone" in q or "mobile" in q) else ("email" if "email" in q else None)
+                if field and masked.get(field):
+                    val = str(masked[field]).replace(" ", "")[-4:]
+                    label = "phone number" if field == "phone" else "email address"
+                    out["forced"] = {
+                        "value": val,
+                        "sources": ["database: customers"],
+                        "answer": f"For privacy, only the last four characters are shown: "
+                                  f"the policyholder's {label} ends in {val}.",
+                    }
             trace.append("privacy_lookup (masked)")
 
-        else:  # doc_qa
-            clauses = retrieve(store, parsed.topic or state["question"], role=role, as_of=as_of)
-            out["clauses"] = [
-                {**c.model_dump(), "cite": c.cite()} for c in clauses
-            ]
-            trace.append(f"retrieve: {len(clauses)} clauses")
+        else:  # doc_qa -> dedicated retrieval service (ingestion + hybrid + rerank)
+            clauses: list[dict] = []
+            rr = (doc_retrieval.retrieve_docs(state["question"], role, cid, history=state.get("history"))
+                  if doc_retrieval.enabled() else None)
+            if rr is not None and rr.get("denied"):
+                # The caller may not see these claims/policies -> no evidence (abstain/decline).
+                trace.append(f"retrieval denied {rr['denied']}")
+            elif rr is not None:
+                for h in (rr.get("evidence") or [])[:8]:
+                    clauses.append({"file": h.get("file", ""), "clause_id": h.get("clause", ""),
+                                    "text": h.get("text", ""), "cite": h.get("cite", "")})
+                trace.append(f"retrieval {len(clauses)} chunks")
+            else:
+                local = retrieve(store, parsed.topic or state["question"], role=role, as_of=as_of)
+                clauses = [{**c.model_dump(), "cite": c.cite()} for c in local]
+                trace.append(f"local.retrieve {len(clauses)} (svc down)")
+            out["clauses"] = clauses
 
         out["trace"] = trace
         return out
@@ -226,17 +354,30 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
                     ("system", COMPOSE_SYSTEM),
                     ("human", compose_user(state["question"], state["role"], _materials(state))),
                 ])
-            except Exception:
+            except Exception as e:
+                log.warning("compose LLM failed (%s); using mock compose", type(e).__name__)
                 draft = _mock_compose(state)
         return {"draft": draft.model_dump(), "trace": state["trace"] + ["compose"]}
 
     def guard(state: AskState) -> dict:
         draft = ComposeResult(**state["draft"])
+        # Refusal is a deterministic decision made only on the decline path; the answer
+        # path never refuses, so the composer cannot falsely decline an answerable question.
+        draft.refused = False
         computed = ComputeResult(**state["computed"]) if state.get("computed") else None
         adjusted, issues = check_grounding(draft, computed)
         if issues and (not adjusted.sources and adjusted.value != "not_found" and not adjusted.refused):
             adjusted.value = "not_found"
             adjusted.answer = "LaneSure's data does not hold a sourced answer to that."
+        # Pin any deterministic value (e.g. masked PII last-4) over the model's.
+        forced = state.get("forced")
+        if forced:
+            adjusted.value = forced["value"]
+            if forced.get("answer"):
+                adjusted.answer = forced["answer"]
+            for s in forced.get("sources", []):
+                if s not in adjusted.sources:
+                    adjusted.sources.append(s)
         return {"draft": adjusted.model_dump(), "trace": state["trace"] + [f"guard: {issues or 'ok'}"]}
 
     def decline_node(state: AskState) -> dict:

@@ -95,6 +95,7 @@ class ComposeResult(BaseModel):
     answer: str
     value: Any = None
     sources: list[str] = Field(default_factory=list)
+    quote: str = ""  # the verbatim words from MATERIALS the answer rests on (grounding check)
     refused: bool = False
 
 
@@ -120,6 +121,7 @@ class AskState(TypedDict, total=False):
     db_rows: list
     clauses: list  # list[Clause.model_dump()]
     computed: dict  # ComputeResult.model_dump()
+    forced: dict  # {"value": ..., "sources": [...]} a deterministic value the guard pins
     draft: dict  # ComposeResult.model_dump()
     # output + explainability
     final: dict  # AskResponse.model_dump()

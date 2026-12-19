@@ -32,9 +32,10 @@ DEFAULT_DEP_RATE = 0.10
 # Nil Depreciation covers most parts but NOT tyres/rubber (A2, D2).
 NIL_DEP_EXCLUDED_MATERIALS = {"tyre", "rubber"}
 
-# Compulsory (fixed) deductible by engine cc. Known anchor: 1,462 cc -> 1,500.
+# Compulsory (fixed) deductible by engine cc. Anchors from the data room:
+# 1,199 cc -> 1,000 (B6); 1,462 cc -> 1,500 (B4); 1,497 cc -> 1,500 (B7).
 # VERIFY the >1500cc value against 06_Rate_Tables.xlsx.
-COMPULSORY_DEDUCTIBLE_TIERS = [(1500, 1500.0), (inf, 3000.0)]
+COMPULSORY_DEDUCTIBLE_TIERS = [(1200, 1000.0), (1500, 1500.0), (inf, 2000.0)]
 
 # Consumables cap introduced in v5 (D7: ₹5,000).
 CONSUMABLES_CAP = {"v5": 5000.0}
