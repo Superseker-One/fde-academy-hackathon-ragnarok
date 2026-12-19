@@ -49,8 +49,12 @@ def _post(path: str, payload: dict, timeout: float = 60):
 
 
 def retrieve_docs(question: str, role: str, caller_id: str, history: list | None = None):
-    return _post("/retrieve", {"question": question, "user": {"id": caller_id, "role": role},
-                               "history": history or []})
+    payload = {"question": question, "user": {"id": caller_id, "role": role}, "history": history or []}
+    for _ in range(2):  # one retry: a busy service must not look like "not in the data"
+        found = _post("/retrieve", payload, timeout=40)
+        if found is not None:
+            return found
+    return None
 
 
 def garage(question: str, role: str, caller_id: str):

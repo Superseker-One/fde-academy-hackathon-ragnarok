@@ -24,7 +24,8 @@ from app import doc_retrieval
 from app import llm
 from app import mcp_client as mcp
 from app.config import ROLE_CUSTOMER, ROLE_MANAGER, VALID_ROLES
-from app.prompts import COMPOSE_SYSTEM, PARSE_SYSTEM, compose_user
+from app.evidence import ASKS_FOR_A_DATE, RANKS, deadline, match_source, quote_supported
+from app.prompts import COMPOSE_SYSTEM, PARSE_SYSTEM, RETRY_QUOTE, compose_user
 from app.rules_engine import compute_payable
 from app.state import AskState, ComposeResult, ComputeResult, ParsedQuery
 from app.tools import (
@@ -42,6 +43,10 @@ from app.turns import CLAIM_RE, CUST_RE, FOLLOW_UP_RE, GARAGE_RE, POLICY_RE, SIU
 log = logging.getLogger("ragnarok.graph")
 
 MESSAGE_LIMIT = 12
+EVIDENCE_LIMIT = 15  # amendments come last in the evidence, so a low limit drops the rule in force
+# The question is about what a paper on the file says, not about the customer record.
+AUTHORITY_RE = re.compile(r"\b(?:authority|approver|approves?|approval|sign(?:s|ed)? off)\b", re.I)
+PAPER_RE = re.compile(r"\b(?:letter|field note|recording|recorded|chat|screenshot|fax|scan|scanned|document)\b", re.I)
 
 
 # =============================================================================
@@ -104,7 +109,8 @@ def _materials(state: AskState) -> str:
     for c in state.get("clauses") or []:
         cite = c.get("cite") or (
             f"{c.get('file', '')}" + (f", {c['clause_id']}" if c.get("clause_id") else ""))
-        parts.append(f"[cite: {cite}]\n{c.get('text', '')[:1200]}")
+        rank = RANKS.get(c.get("authority"))
+        parts.append(f"[cite: {cite}]\n" + (f"[rank: {rank}]\n" if rank else "") + c.get("text", "")[:1200])
     for r in state.get("db_rows") or []:
         parts.append("[database row] " + ", ".join(f"{k}={v}" for k, v in r.items()))
     computed = state.get("computed") or {}
@@ -114,7 +120,26 @@ def _materials(state: AskState) -> str:
             f"Applied clauses: {', '.join(computed.get('applied_clauses', []))}. "
             f"Breakdown: {computed.get('breakdown')}"
         )
+    if state.get("search_failed"):
+        parts.append("[note] The document search did not respond. If the answer needs a document, say so.")
     return "\n\n".join(parts) if parts else "(no materials found)"
+
+
+def _verify(state: AskState, draft: ComposeResult) -> tuple[list[str], bool]:
+    """(the retrieved citations the draft relies on, whether its quote is in the retrieved text).
+
+    If the quote is genuine but comes from a passage the draft did not name, that passage is cited too.
+    """
+    texts = {c["cite"]: c.get("text", "") for c in state["clauses"] if c.get("cite")}
+    sources = list(dict.fromkeys(filter(None, (match_source(source, list(texts)) for source in draft.sources))))
+    if quote_supported(draft.quote, [texts[source] for source in sources]):
+        return sources, True
+    quoted = next((cite for cite, text in texts.items() if quote_supported(draft.quote, [text])), None)
+    return (sources + [quoted], True) if quoted else (sources, False)
+
+
+def _documents_only(state: AskState) -> bool:
+    return bool(state["clauses"]) and not (state["db_rows"] or state["computed"] or state["forced"])
 
 
 # =============================================================================
@@ -137,7 +162,7 @@ def build_graph(
         return {
             "role": role, "caller_id": state.get("caller_id", ""), "trace": ["prepare"],
             "parsed": {}, "authz": {}, "route": "", "db_rows": [], "clauses": [],
-            "computed": {}, "forced": {}, "draft": {}, "final": {},
+            "computed": {}, "forced": {}, "draft": {}, "final": {}, "search_failed": False,
             "as_of_date": None, "wording_version": None,
             "question_for_tools": "", "topic_context": "", "preflight": "", "reply": "",
         }
@@ -340,19 +365,20 @@ def build_graph(
         elif parsed.intent == "db_aggregate":
             q = q_lower
             city = _city_in(question)
-            if "settled" in q and city:
+            counting = not parsed.claim_no and re.search(r"\b(?:how many|count|number of)\b", q)
+            if counting and "settled" in q and city:
                 rows = _mcp_rows("claims", {"loss_city": city, "status": "settled"}, "count")
                 n = rows[0]["value"] if rows else db.count_settled_in_city(city)
                 out["db_rows"].append({"settled_claims": n, "city": city})
                 out["forced"] = {"value": n, "sources": ["database: claims"]}
-            elif ("waiting" in q and "manager" in q) or "referred" in q:
+            elif counting and (("waiting" in q and "manager" in q) or "referred" in q):
                 rows = _mcp_rows("claims", {"status": "referred"}, "count")
                 n = rows[0]["value"] if rows else db.count_by_status("referred")
                 out["db_rows"].append({"claims_waiting_for_manager": n})
                 out["forced"] = {"value": n, "sources": ["database: claims"]}
             trace.append("db_aggregate")
 
-        elif parsed.intent == "privacy_lookup":
+        elif parsed.intent == "privacy_lookup" and not parsed.is_siu and not PAPER_RE.search(question):
             if parsed.claim_no and claim:
                 cust_id = db.owner_customer_id(claim_no=parsed.claim_no)
             else:
@@ -381,7 +407,9 @@ def build_graph(
                     }
             trace.append("privacy_lookup (masked)")
 
-        else:  # doc_qa -> dedicated retrieval service (ingestion + hybrid + rerank)
+        # Search the documents unless code has already settled the answer. The planner's label is a hint:
+        # a wrong one must not hide the evidence.
+        if not out.get("forced") and not (parsed.intent == "compute_payable" and parsed.claim_no):
             clauses: list[dict] = []
             history = [{"role": "user", "content": state["topic_context"]}] if state["topic_context"] else []
             rr = (doc_retrieval.retrieve_docs(question, role, cid, history=history)
@@ -390,15 +418,27 @@ def build_graph(
                 # The caller may not see these claims/policies -> no evidence (abstain/decline).
                 trace.append(f"retrieval denied {rr['denied']}")
             elif rr is not None:
-                for h in (rr.get("evidence") or [])[:8]:
+                for h in (rr.get("evidence") or [])[:EVIDENCE_LIMIT]:
                     clauses.append({"file": h.get("file", ""), "clause_id": h.get("clause", ""),
+                                    "authority": h.get("authority"),
                                     "text": h.get("text", ""), "cite": h.get("cite", "")})
                 trace.append(f"retrieval {len(clauses)} chunks")
             else:
                 local = retrieve(store, parsed.topic or question, role=role, as_of=as_of)
                 clauses = [{**c.model_dump(), "cite": c.cite()} for c in local]
+                out["search_failed"] = doc_retrieval.enabled() and not clauses
                 trace.append(f"local.retrieve {len(clauses)} (svc down)")
             out["clauses"] = clauses
+            # Authority follows the payable amount, not the estimate (manual 8.2), so work it out if it is not recorded.
+            if claim and claim.get("payable_amount") is None and use_mcp and AUTHORITY_RE.search(question):
+                worked_out = mcp.payable(role, cid, parsed.claim_no)
+                if worked_out and worked_out.get("ok") is not False and worked_out.get("value") is not None:
+                    out["db_rows"].append({"calculator": parsed.claim_no, "payable_amount_worked_out": worked_out["value"],
+                                           "settlement_basis": worked_out.get("settlement_basis")})
+                    trace.append(f"mcp.payable {worked_out['value']} (for approval authority)")
+            garage = db.get_garage(parsed.garage_id) if parsed.garage_id else None
+            if garage:  # the city tier decides the labour rate (manual 12.2)
+                out["db_rows"].append(garage)
 
         out["trace"] = trace
         return out
@@ -406,6 +446,9 @@ def build_graph(
     def compose(state: AskState) -> dict:
         if (forced := state.get("forced")) and forced.get("answer"):
             draft = ComposeResult(answer=forced["answer"], value=forced["value"], sources=forced["sources"])
+        elif state["search_failed"] and not any(state.get(f) for f in ("clauses", "db_rows", "computed", "forced")):
+            draft = ComposeResult(answer="The document search did not respond, so I cannot answer that yet. "
+                                         "Please try again.", value="not_found")
         elif not any(state.get(field) for field in ("clauses", "db_rows", "computed", "forced")):
             draft = ComposeResult(answer="LaneSure's data does not hold a sourced answer to that.", value="not_found")
         elif llm.mock_enabled():
@@ -413,12 +456,17 @@ def build_graph(
         else:
             try:
                 runnable = llm.flash_structured(ComposeResult)
-                draft = runnable.invoke([
+                messages = [
                     ("system", COMPOSE_SYSTEM),
                     ("human", compose_user(
                         state["question_for_tools"], state["role"], _materials(state), state["topic_context"],
+                        owner=state["role"] == ROLE_CUSTOMER and not state["authz"].get("restricted")
+                        and bool(state["parsed"].get("claim_no") or state["parsed"].get("policy_no")),
                     )),
-                ])
+                ]
+                draft = runnable.invoke(messages)
+                if _documents_only(state) and draft.value != "not_found" and not _verify(state, draft)[1]:
+                    draft = runnable.invoke(messages + [("human", RETRY_QUOTE)])
             except Exception as e:
                 log.warning("compose LLM failed (%s); using mock compose", type(e).__name__)
                 draft = _mock_compose(state)
@@ -431,37 +479,27 @@ def build_graph(
         draft.refused = False
         computed = ComputeResult(**state["computed"]) if state.get("computed") else None
         adjusted, issues = check_grounding(draft, computed)
-        if state["clauses"] and not state["db_rows"] and not computed and not state["forced"]:
-            def _norm(t: str) -> str:  # punctuation/whitespace-insensitive comparison
-                return re.sub(r"[^a-z0-9 ]+", "", " ".join(str(t).split()).casefold())
-
-            clause_cites = [clause["cite"] for clause in state["clauses"] if clause.get("cite")]
-
-            def _backed(src: str) -> bool:  # source lines up with a retrieved clause's cite
-                s = src.lower().replace(" ", "")
-                return any(s in c.lower().replace(" ", "") or c.lower().replace(" ", "") in s
-                           for c in clause_cites)
-
-            # Keep sources backed by a retrieved clause; if the model's sources don't line up,
-            # fall back to the retrieved cites rather than blanking an otherwise-grounded answer.
-            backed = [source for source in adjusted.sources if _backed(source)]
-            if backed:
-                adjusted.sources = backed
-            elif adjusted.value != "not_found" and clause_cites:
-                adjusted.sources = clause_cites[:2]
-            # Anti-hallucination: the cited quote must appear in a cited clause (punctuation-insensitive).
-            if not llm.mock_enabled() and adjusted.value != "not_found":
-                quote = _norm(draft.quote)
-                if not quote or not any(
-                    quote in _norm(clause["text"]) for clause in state["clauses"]
-                ):
-                    issues.append("answer lacks a quote from a cited clause")
-                    adjusted.sources = []
+        if _documents_only(state):
+            adjusted.sources, quoted = _verify(state, draft)
+            if not llm.mock_enabled() and adjusted.value != "not_found" and not quoted:
+                issues.append("answer lacks a quote from a cited clause")
+                adjusted.sources = []
             if adjusted.value != "not_found" and not adjusted.sources:
                 issues.append("answer has no verified source")
         if issues and (not adjusted.sources and adjusted.value != "not_found" and not adjusted.refused):
             adjusted.value = "not_found"
             adjusted.answer = "LaneSure's data does not hold a sourced answer to that."
+        if adjusted.value != "not_found":
+            due = deadline(draft.deadline_start, draft.deadline_days,
+                           [clause.get("text", "") for clause in state["clauses"]])
+            wants_date = ASKS_FOR_A_DATE.search(state["question_for_tools"]) or "{deadline}" in str(adjusted.value)
+            if due and wants_date:
+                adjusted.value = due
+                if "{deadline}" not in adjusted.answer:
+                    adjusted.answer = f"{adjusted.answer} The date is {due}."
+            elif "{deadline}" in str(adjusted.value):  # code could not confirm the parts
+                adjusted.value, adjusted.answer = "not_found", "I found the rule but could not work out a reliable date from it."
+            adjusted.answer = adjusted.answer.replace("{deadline}", due or "the end of that period")
         # Pin any deterministic value (e.g. masked PII last-4) over the model's.
         forced = state.get("forced")
         if forced:

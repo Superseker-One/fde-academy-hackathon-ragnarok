@@ -20,6 +20,8 @@ from pydantic import BaseModel
 
 from app.config import MODEL_FLASH, MODEL_LITE
 
+OPENROUTER_URL = "https://openrouter.ai/api/v1"
+
 
 def _gemini(model: str) -> BaseChatModel:
     from langchain_google_genai import ChatGoogleGenerativeAI
@@ -33,15 +35,21 @@ def _gemini(model: str) -> BaseChatModel:
 
 
 def _openrouter() -> BaseChatModel | None:
-    """OpenAI-compatible OpenRouter client, or None when not configured."""
-    base = os.environ.get("FALLBACK_BASE_URL")
-    model = os.environ.get("FALLBACK_MODEL")
-    key = os.environ.get("FALLBACK_API_KEY")
+    """OpenAI-compatible OpenRouter client, or None when not configured.
+
+    OPENROUTER_API_KEY and OPENROUTER_MODEL (written by tools/setup_openrouter.py) win over FALLBACK_*.
+    """
+    base, model, key = (os.environ.get(f"FALLBACK_{name}") for name in ("BASE_URL", "MODEL", "API_KEY"))
+    if os.environ.get("OPENROUTER_API_KEY"):
+        base, key = OPENROUTER_URL, os.environ["OPENROUTER_API_KEY"]
+        model = os.environ.get("OPENROUTER_MODEL") or model
     if not (base and model and key):
         return None
     from langchain_openai import ChatOpenAI
 
-    return ChatOpenAI(base_url=base, model=model, api_key=key, temperature=0, timeout=60)
+    # Some models do not accept a temperature. The setup script records that.
+    settings = {} if os.environ.get("OPENROUTER_NO_TEMPERATURE") == "1" else {"temperature": 0}
+    return ChatOpenAI(base_url=base, model=model, api_key=key, timeout=60, **settings)
 
 
 def _primary_secondary(model_id: str) -> tuple[BaseChatModel | None, BaseChatModel | None]:

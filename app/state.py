@@ -100,6 +100,9 @@ class ComposeResult(BaseModel):
     sources: list[str] = Field(default_factory=list)
     quote: str = ""  # the verbatim words from MATERIALS the answer rests on (grounding check)
     refused: bool = False
+    # For "by what date" questions: the model names the parts and code adds them up.
+    deadline_start: Optional[str] = None  # YYYY-MM-DD
+    deadline_days: Optional[int] = None  # calendar days
 
 
 # ---------------------------------------------------------------------------
@@ -130,6 +133,7 @@ class AskState(TypedDict, total=False):
     route: str
     db_rows: list
     clauses: list  # list[Clause.model_dump()]
+    search_failed: bool  # the document search did not respond
     computed: dict  # ComputeResult.model_dump()
     forced: dict  # {"value": ..., "sources": [...]} a deterministic value the guard pins
     draft: dict  # ComposeResult.model_dump()

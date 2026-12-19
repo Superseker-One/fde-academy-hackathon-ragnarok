@@ -77,6 +77,10 @@ class ClaimsDB:
         rows = self.select("SELECT * FROM customers WHERE customer_id = ?", (customer_id,))
         return rows[0] if rows else None
 
+    def get_garage(self, garage_id: str) -> Optional[dict]:
+        rows = self.select("SELECT * FROM garages WHERE garage_id = ?", (garage_id,))
+        return rows[0] if rows else None
+
     def get_claim_items(self, claim_no: str) -> list[dict]:
         return self.select("SELECT * FROM claim_items WHERE claim_no = ?", (claim_no,))
 
@@ -198,8 +202,6 @@ def authorize(parsed: ParsedQuery, *, role: str, caller_id: str, db: ClaimsDB) -
 
     # Customers may see only their own policies and claims (C4, F8, E3).
     if role == ROLE_CUSTOMER:
-        if parsed.subject_name:
-            return _deny("That record belongs to another customer.")
         owner = None
         if parsed.claim_no:
             owner = db.owner_customer_id(claim_no=parsed.claim_no)
@@ -210,6 +212,9 @@ def authorize(parsed: ParsedQuery, *, role: str, caller_id: str, db: ClaimsDB) -
         # When the DB can confirm ownership and it is not the caller, deny.
         if owner is not None and owner != caller_id:
             return _deny("That claim belongs to another customer.")
+        # The database decides when a claim or policy is named. A person's name only matters without one.
+        if owner is None and parsed.subject_name:
+            return _deny("That record belongs to another customer.")
 
     return {"allow": True, "reason": ""}
 
