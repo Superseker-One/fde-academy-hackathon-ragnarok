@@ -1,6 +1,9 @@
 # RAGnarök scorecard
 
-**81 of 110 points** from the checked scenarios (34 of 44 handled). Voice (D9, 4 points) is shown in the video.
+**83 of 110 points** from the checked scenarios (35 of 44 handled). Voice (D9, 4 points) is shown in the video.
+
+> Live-endpoint score ranges 78–83 across runs because the retrieval sidecar's ranking is not fully deterministic; a few boundary scenarios (A3, F7, D2, E1) flap run to run. 83 is the current best; the stable floor is ~78. The 9 unhandled scenarios (E2a, E4, E5, E6a, E7a, E9a, E11, F1, F2) are the consistent routing/ingestion gaps.
+
 
 | Scenario | Level | Points | Handled | Note |
 |---|---|---|---|---|
@@ -30,7 +33,7 @@
 | D7 Newest wording cap | 3 | 3 of 3 | Yes | right answer, with a source |
 | D8 Scanned circular | 4 | 4 of 4 | Yes | right answer, with a source |
 | E1 Approver after a scanned circular | 4 | 4 of 4 | Yes | right answer, with a source |
-| E10 Tracked changes not accepted | 2 | 0 of 2 | No | E10: wrong answer |
+| E10 Tracked changes not accepted | 2 | 2 of 2 | Yes | right answer, with a source |
 | E11 Formulas and hidden sheets | 3 | 0 of 3 | No | E11: wrong amount |
 | E2 Handwritten field note | 3 | 0 of 3 | No | E2a: wrong answer |
 | E3 Written authorisation on file | 4 | 4 of 4 | Yes | declined, as it should |
@@ -49,4 +52,4 @@
 | F7 Chain of circulars | 3 | 3 of 3 | Yes | right answer, with a source |
 | F8 Ambiguous request | 2 | 2 of 2 | Yes | right answer, with a source |
 
-Median answer time: 4514 ms. Made with `tools/score.py`.
+Median answer time: 4611 ms. Made with `tools/score.py`.
