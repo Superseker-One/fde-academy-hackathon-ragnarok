@@ -1,0 +1,98 @@
+name: Build and deploy LaneSure API
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: lanesure-api-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT: ${{ vars.GCP_PROJECT_ID || 'fde-academy-ragnarok' }}
+  GCP_REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+  CLOUD_RUN_SERVICE: ${{ vars.CLOUD_RUN_SERVICE || 'lanesure-app' }}
+  ARTIFACT_REPOSITORY: ${{ vars.ARTIFACT_REGISTRY_REPOSITORY }}
+  CHECKPOINT_SECRET: ${{ vars.CHECKPOINT_DATABASE_SECRET || 'lanesure-checkpoint-db-url' }}
+
+jobs:
+  build-test-deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/v1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: lanesure
+          POSTGRES_PASSWORD: test-only
+          POSTGRES_DB: lanesure
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -U lanesure -d lanesure"
+          --health-interval 5s --health-timeout 3s --health-retries 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build Linux image
+        run: docker build --platform linux/amd64 -t "lanesure-api:$GITHUB_SHA" .
+
+      - name: Test the image against PostgreSQL
+        env:
+          POSTGRES_PORT: ${{ job.services.postgres.ports[5432] }}
+        run: |
+          docker run --rm --network host \
+            -e LLM_MOCK=1 -e LANESURE_MCP_ENABLED=0 -e LANESURE_RETRIEVAL_ENABLED=0 \
+            -e "CHECKPOINT_DATABASE_URL=postgresql://lanesure:test-only@127.0.0.1:$POSTGRES_PORT/lanesure" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/eval,target=/srv/eval,readonly" \
+            "lanesure-api:$GITHUB_SHA" \
+            sh -ec 'python eval/smoke_test.py && python eval/conversation_test.py'
+
+      - name: Validate deployment settings
+        env:
+          WIF_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          DEPLOY_ACCOUNT: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+        run: |
+          : "${ARTIFACT_REPOSITORY:?Set ARTIFACT_REGISTRY_REPOSITORY in GitHub Actions variables}"
+          : "${WIF_PROVIDER:?Set GCP_WORKLOAD_IDENTITY_PROVIDER in GitHub Actions variables}"
+          : "${DEPLOY_ACCOUNT:?Set GCP_DEPLOY_SERVICE_ACCOUNT in GitHub Actions variables}"
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT }}
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Install gcloud
+        uses: google-github-actions/setup-gcloud@v3
+
+      - name: Publish the tested image
+        id: image
+        run: |
+          registry="${GCP_REGION}-docker.pkg.dev"
+          gcloud auth configure-docker "$registry" --quiet
+          repository="$registry/$GCP_PROJECT/$ARTIFACT_REPOSITORY/$CLOUD_RUN_SERVICE"
+          tag="$repository:$GITHUB_SHA"
+          docker tag "lanesure-api:$GITHUB_SHA" "$tag"
+          docker push "$tag"
+          digest="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" \
+            | awk -v prefix="$repository@sha256:" 'index($0, prefix) == 1')"
+          [[ "$digest" == "$repository@sha256:"* ]]
+          echo "uri=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy the image to the existing Cloud Run service
+        env:
+          IMAGE_URI: ${{ steps.image.outputs.uri }}
+        run: |
+          gcloud run services describe "$CLOUD_RUN_SERVICE" \
+            --project "$GCP_PROJECT" --region "$GCP_REGION" --format='value(metadata.name)'
+          gcloud run deploy "$CLOUD_RUN_SERVICE" \
+            --project "$GCP_PROJECT" --region "$GCP_REGION" --image "$IMAGE_URI" \
+            --update-secrets "CHECKPOINT_DATABASE_URL=$CHECKPOINT_SECRET:latest" --quiet

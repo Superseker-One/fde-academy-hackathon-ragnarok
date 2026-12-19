@@ -35,9 +35,10 @@ curl -s -X POST https://lanesure-app-bkjcawicfq-el.a.run.app/ask \
        "conversation_id":"c1"}'
 ```
 
-`/ask` is `POST`-only (a browser `GET` returns `405`). Body: `question`, `user` (`id` + `role` ∈
-`customer` | `claims_executive` | `claims_manager`), and a `conversation_id` so `Then:` follow-ups
-inherit the prior claim.
+`/ask` accepts `question`, `user` (`id` and `role`), and an optional `conversation_id`. Send the
+same ID, user ID, and role for each turn of a chat. Use a fresh conversation ID for a new chat.
+Requests without an ID run independently. If two requests overlap for the same chat, the second
+receives HTTP 409 and can be retried after the first finishes.
 
 ## Architecture
 
@@ -49,15 +50,21 @@ clause, nothing private, correct `refused`) never ride on the model.
 
 ```
 POST /ask
-  prepare -> plan ->(route) decline / clarify -> finalize
-                 \-> authorize ->(allow?) -> gather -> compose -> guard -> finalize
+  prepare -> classify -> greeting / help / refusal -> finalize
+                     \-> plan -> clarify / decline -> finalize
+                              \-> authorize -> gather -> compose -> guard -> finalize
 
   gather calls, deterministically:
     • lanesure-mcp         claims DB queries + authoritative payable calculation
     • lanesure-retrieval   document retrieval (Chroma), garage status, authorisation lookup
   compose: OpenRouter (Qwen4) writes prose around the forced value + cited clauses
-  guard:   PII mask + grounding check (the computed value is forced into the reply)
+  guard:   verify grounding and pin values returned by deterministic tools
 ```
+
+LangGraph keeps up to 12 messages in active state and resolves follow-ups against the previous
+claims topic. Each turn starts with fresh evidence and authorization. Cloud Run shares a PostgreSQL
+checkpointer across instances and revisions. Local runs use in-memory checkpoints when
+`CHECKPOINT_DATABASE_URL` is unset. Browser chat display history is managed by the frontend.
 
 ### Three deployed services (Cloud Run, `asia-south1`, project `fde-academy-ragnarok`)
 
@@ -84,7 +91,9 @@ not a wrong amount or a leak.
 | File | Role |
 |---|---|
 | `main.py` | FastAPI: `POST /ask` (+ `GET /health`); compiles the graph once |
-| `graph.py` | The LangGraph `StateGraph`: nodes, conditional edges, `MemorySaver` checkpointer |
+| `graph.py` | LangGraph nodes, conditional routing and conversation state updates |
+| `turns.py` | Pre-model intent checks for greetings, follow-ups and blocked requests |
+| `checkpoints.py` | PostgreSQL checkpoints, local memory and per-conversation concurrency |
 | `state.py` | API models + internal LLM I/O schemas + graph state |
 | `llm.py` | Model tiers, structured output, OpenRouter config, mock mode |
 | `mcp_client.py` | Typed sync client for the MCP sidecar (per-caller bearer token) |
@@ -111,7 +120,53 @@ falls back to its local DB + rules engine so the plumbing can be tested without 
 Offline plumbing test (no API, no quota):
 ```bash
 LLM_MOCK=1 python eval/smoke_test.py
+python eval/conversation_test.py
 ```
+
+Set `CHECKPOINT_DATABASE_URL` to an expendable PostgreSQL database to also test persistence across
+API restarts. The tests write checkpoints to the configured database.
+
+## Deploy the Docker image to Cloud Run
+
+[The GitHub Actions workflow](.github/workflows/cloud-run.yml) runs only when manually dispatched
+on `v1`. Once the workflow file is on the default branch, open **Actions → Build and deploy
+LaneSure API → Run workflow**, select `v1`, and start the run. It builds the Linux AMD64 image,
+runs the offline and PostgreSQL tests, publishes the tested image to Artifact Registry with the
+commit SHA as the tag, and deploys its digest to the existing Cloud Run service.
+
+Add these under **GitHub repository → Settings → Secrets and variables → Actions → Variables**.
+
+| Variable | Required value |
+|---|---|
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | Full resource name, such as `projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER` |
+| `GCP_DEPLOY_SERVICE_ACCOUNT` | GitHub deployer service account email |
+| `ARTIFACT_REGISTRY_REPOSITORY` | Existing Docker repository name in Artifact Registry, in the deployment region |
+| `GCP_PROJECT_ID` | Defaults to `fde-academy-ragnarok` |
+| `GCP_REGION` | Defaults to `asia-south1` |
+| `CLOUD_RUN_SERVICE` | Defaults to `lanesure-app` |
+| `CHECKPOINT_DATABASE_SECRET` | Secret Manager secret name, defaults to `lanesure-checkpoint-db-url` |
+
+Before the first deploy:
+
+1. Enable Cloud Run, Artifact Registry, IAM Credentials, Security Token Service, and Secret
+   Manager in the Google Cloud project. Configure GitHub Workload Identity Federation for this
+   repository and the `v1` ref. Allow the federated identity to impersonate the deployer
+   (`roles/iam.workloadIdentityUser`). Give the deployer Artifact Registry Writer on the Docker
+   repository, Cloud Run Developer on the existing service, and Service Account User on the
+   Cloud Run runtime identity. [Google's Workload Identity Federation setup](https://docs.cloud.google.com/iam/docs/workload-identity-federation-with-deployment-pipelines)
+2. Create a dedicated PostgreSQL database reachable from Cloud Run. The database user needs
+   permission to create and update the LangGraph tables in its schema. Add its DSN as a version of
+   the `lanesure-checkpoint-db-url` secret and grant the **runtime** identity Secret Manager Secret
+   Accessor on that secret. For Cloud SQL over its Unix socket, attach the instance to `lanesure-app`,
+   grant the runtime identity Cloud SQL Client, and set the DSN using
+   `postgresql://USER:ENCODED_PASSWORD@/DB?host=/cloudsql/PROJECT:REGION:INSTANCE`.
+   [Connect Cloud Run to Cloud SQL for PostgreSQL](https://docs.cloud.google.com/sql/docs/postgres/connect-run)
+3. Keep the model, MCP, and retrieval settings on the existing Cloud Run service. The deploy
+   command updates the image and the single checkpoint secret binding.
+
+The hackathon API accepts the caller identity in the request body. Use authenticated identities
+before handling real claims. PostgreSQL contains chat transcripts and checkpoint versions, so
+limit database access and set retention for that data before production use.
 
 ## Score against the kit
 

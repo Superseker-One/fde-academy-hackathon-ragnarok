@@ -2,7 +2,7 @@
 used only to parse the question and to compose the final prose. Routing, authorization,
 DB access, temporal resolution, arithmetic, masking and grounding are deterministic nodes.
 
-    START -> prepare -> plan ->(route)
+    START -> prepare -> classify -> fixed reply OR plan ->(route)
         decline  -> decline_node  -> finalize -> END
         clarify  -> clarify_node  -> finalize -> END
         else     -> authorize ->(allow?)
@@ -15,13 +15,15 @@ import logging
 import re
 from datetime import date
 
+from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from app import doc_retrieval
 from app import llm
 from app import mcp_client as mcp
-from app.config import ROLE_CUSTOMER, SCENARIO_TODAY, VALID_ROLES
+from app.config import ROLE_CUSTOMER, ROLE_MANAGER, VALID_ROLES
 from app.prompts import COMPOSE_SYSTEM, PARSE_SYSTEM, compose_user
 from app.rules_engine import compute_payable
 from app.state import AskState, ComposeResult, ComputeResult, ParsedQuery
@@ -31,18 +33,15 @@ from app.tools import (
     StubKnowledgeStore,
     authorize,
     check_grounding,
-    last_four,
     mask_record,
     resolve_temporal,
     retrieve,
 )
+from app.turns import CLAIM_RE, CUST_RE, FOLLOW_UP_RE, GARAGE_RE, POLICY_RE, SIU_RE, classify_input
 
 log = logging.getLogger("ragnarok.graph")
 
-CLAIM_RE = re.compile(r"CL-\d{2}-\d{7}", re.I)
-POLICY_RE = re.compile(r"LS-PC-[\w-]+", re.I)
-CUST_RE = re.compile(r"CU-\d+", re.I)
-GARAGE_RE = re.compile(r"G-\d+", re.I)
+MESSAGE_LIMIT = 12
 
 
 # =============================================================================
@@ -123,7 +122,10 @@ def _materials(state: AskState) -> str:
 # =============================================================================
 
 
-def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None):
+def build_graph(
+    db: ClaimsDB | None = None, store: KnowledgeStore | None = None,
+    *, checkpointer: BaseCheckpointSaver | bool | None = None,
+):
     db = db or ClaimsDB()
     store = store or StubKnowledgeStore()
 
@@ -131,27 +133,81 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
     def prepare(state: AskState) -> dict:
         role = state.get("role", "")
         role = role if role in VALID_ROLES else ROLE_CUSTOMER
-        return {"role": role, "caller_id": state.get("caller_id", ""), "trace": ["prepare"]}
+        # The checkpointer restores every channel. Evidence and decisions belong to one turn.
+        return {
+            "role": role, "caller_id": state.get("caller_id", ""), "trace": ["prepare"],
+            "parsed": {}, "authz": {}, "route": "", "db_rows": [], "clauses": [],
+            "computed": {}, "forced": {}, "draft": {}, "final": {},
+            "as_of_date": None, "wording_version": None,
+            "question_for_tools": "", "topic_context": "", "preflight": "", "reply": "",
+        }
+
+    def classify(state: AskState) -> dict:
+        q = state["question"]
+        bare_claim = CLAIM_RE.fullmatch(q.strip().rstrip(".?!"))
+        if bare_claim and state.get("pending_question"):
+            q = f"{state['pending_question']} (claim {bare_claim.group().upper()})"
+
+        route, reply, question = classify_input(q, can_view_siu=state["role"] == ROLE_MANAGER)
+        context = ""
+        if not reply and FOLLOW_UP_RE.search(question) and not any(
+            pattern.search(question) for pattern in (CLAIM_RE, POLICY_RE, CUST_RE, GARAGE_RE)
+        ):
+            context = state.get("last_topic", "")
+            if state.get("last_claim_no"):
+                question = f"{question} (claim {state['last_claim_no']})"
+        return {
+            "route": route, "preflight": route, "reply": reply,
+            "question_for_tools": question, "topic_context": context,
+            "trace": state["trace"] + [f"classify: {route}"],
+        }
+
+    def fixed_reply(state: AskState) -> dict:
+        draft = ComposeResult(answer=state["reply"], refused=state["route"] == "decline")
+        return {"draft": draft.model_dump()}
 
     def plan(state: AskState) -> dict:
-        q = state["question"]
+        q = state["question_for_tools"]
         if llm.mock_enabled():
             parsed = _mock_parse(q)
         else:
             try:
                 runnable = llm.lite_structured(ParsedQuery)
+                context = state["topic_context"]
+                prompt = f"Previous question for reference: {context}\nCurrent question: {q}" if context else q
                 parsed = runnable.invoke(
-                    [("system", PARSE_SYSTEM), ("human", q)]
+                    [("system", PARSE_SYSTEM), ("human", prompt)]
                 )
             except Exception as e:
                 log.warning("plan LLM failed (%s); using mock parse", type(e).__name__)
                 parsed = _mock_parse(q)  # degrade safely rather than 500
-        # Follow-up: inherit the previous claim when this question names none.
-        if not parsed.claim_no and state.get("last_claim_no"):
-            parsed.claim_no = state["last_claim_no"]
+        # Bind record lookups to IDs from the input or the resolved conversation context.
+        for field, pattern in (
+            ("claim_no", CLAIM_RE), ("policy_no", POLICY_RE),
+            ("customer_id", CUST_RE), ("garage_id", GARAGE_RE),
+        ):
+            match = pattern.search(q)
+            setattr(parsed, field, match.group().upper() if match else None)
+        parsed.is_siu = parsed.is_siu or bool(SIU_RE.search(q))
+        if parsed.is_siu and state["role"] != ROLE_MANAGER:
+            parsed.intent = "decline"
+            return {"parsed": parsed.model_dump(), "route": "decline",
+                    "reply": "SIU findings are restricted to Claims Managers.",
+                    "trace": state["trace"] + ["plan: restricted SIU"]}
+        if parsed.out_of_scope:
+            parsed.intent = "decline"
+        elif parsed.intent != "decline":
+            if state["preflight"] in ("compute_payable", "privacy_lookup", "db_aggregate"):
+                parsed.intent = state["preflight"]
+            if parsed.intent == "clarify" and parsed.claim_no:
+                parsed.intent = "doc_qa"
+            if not parsed.claim_no and (
+                parsed.intent == "clarify" or re.search(r"\b(?:my|this|that) claim\b", q, re.I)
+                and parsed.intent == "compute_payable"
+            ):
+                parsed.intent = "clarify"
         trace = state.get("trace", []) + [f"plan: intent={parsed.intent}"]
-        return {"parsed": parsed.model_dump(), "route": parsed.intent, "trace": trace,
-                "last_claim_no": parsed.claim_no or state.get("last_claim_no")}
+        return {"parsed": parsed.model_dump(), "route": parsed.intent, "trace": trace}
 
     def authz_node(state: AskState) -> dict:
         parsed = ParsedQuery(**state["parsed"])
@@ -159,8 +215,9 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
         # Written authorisation (E3): a third party named in an on-file letter may see a
         # claim's status/amount only. The letter check runs in the retrieval service (no LLM).
         if (not decision["allow"] and state["role"] == ROLE_CUSTOMER and parsed.claim_no
+                and not parsed.is_siu and parsed.intent != "privacy_lookup"
                 and doc_retrieval.enabled()):
-            az = doc_retrieval.authz(state["question"], state["role"], state["caller_id"])
+            az = doc_retrieval.authz(state["question_for_tools"], state["role"], state["caller_id"])
             if az and parsed.claim_no in (az.get("authorised_claims") or []):
                 decision = {"allow": True, "reason": "", "restricted": True}
         return {"authz": decision, "trace": state["trace"] + [f"authorize: allow={decision['allow']}"]}
@@ -195,13 +252,14 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
                 return r.get("rows") or []
             return None
 
-        q_lower = state["question"].lower()
+        question = state["question_for_tools"]
+        q_lower = question.lower()
         restricted = bool((state.get("authz") or {}).get("restricted"))
 
         # --- Garage cashless status (D4/F3): deterministic, via the retrieval service ---
         if parsed.garage_id and ("cashless" in q_lower or "network garage" in q_lower) \
                 and doc_retrieval.enabled():
-            g = doc_retrieval.garage(state["question"], role, cid)
+            g = doc_retrieval.garage(question, role, cid)
             if g and g.get("found"):
                 out["db_rows"].append({"garage": g["garage_id"], "cashless": g["value"],
                                        "as_of": g.get("on_date")})
@@ -221,7 +279,7 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
         if restricted and parsed.claim_no:
             c = db.get_claim(parsed.claim_no)
             status = (c or {}).get("status")
-            rr = doc_retrieval.retrieve_docs(state["question"], role, cid) if doc_retrieval.enabled() else None
+            rr = doc_retrieval.retrieve_docs(question, role, cid) if doc_retrieval.enabled() else None
             auth_cite = None
             for h in ((rr or {}).get("evidence") or []):
                 if "authorisation" in (h.get("file", "") + h.get("cite", "")).lower():
@@ -280,8 +338,8 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
                 trace.append(f"local.compute {res.value} (mcp unavailable)")
 
         elif parsed.intent == "db_aggregate":
-            q = state["question"].lower()
-            city = _city_in(state["question"])
+            q = q_lower
+            city = _city_in(question)
             if "settled" in q and city:
                 rows = _mcp_rows("claims", {"loss_city": city, "status": "settled"}, "count")
                 n = rows[0]["value"] if rows else db.count_settled_in_city(city)
@@ -310,7 +368,7 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
             if masked:
                 out["db_rows"] = [masked]
                 # The specific PII value is produced deterministically, not by the LLM.
-                q = state["question"].lower()
+                q = q_lower
                 field = "phone" if ("phone" in q or "mobile" in q) else ("email" if "email" in q else None)
                 if field and masked.get(field):
                     val = str(masked[field]).replace(" ", "")[-4:]
@@ -325,7 +383,8 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
 
         else:  # doc_qa -> dedicated retrieval service (ingestion + hybrid + rerank)
             clauses: list[dict] = []
-            rr = (doc_retrieval.retrieve_docs(state["question"], role, cid, history=state.get("history"))
+            history = [{"role": "user", "content": state["topic_context"]}] if state["topic_context"] else []
+            rr = (doc_retrieval.retrieve_docs(question, role, cid, history=history)
                   if doc_retrieval.enabled() else None)
             if rr is not None and rr.get("denied"):
                 # The caller may not see these claims/policies -> no evidence (abstain/decline).
@@ -336,7 +395,7 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
                                     "text": h.get("text", ""), "cite": h.get("cite", "")})
                 trace.append(f"retrieval {len(clauses)} chunks")
             else:
-                local = retrieve(store, parsed.topic or state["question"], role=role, as_of=as_of)
+                local = retrieve(store, parsed.topic or question, role=role, as_of=as_of)
                 clauses = [{**c.model_dump(), "cite": c.cite()} for c in local]
                 trace.append(f"local.retrieve {len(clauses)} (svc down)")
             out["clauses"] = clauses
@@ -345,14 +404,20 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
         return out
 
     def compose(state: AskState) -> dict:
-        if llm.mock_enabled():
+        if (forced := state.get("forced")) and forced.get("answer"):
+            draft = ComposeResult(answer=forced["answer"], value=forced["value"], sources=forced["sources"])
+        elif not any(state.get(field) for field in ("clauses", "db_rows", "computed", "forced")):
+            draft = ComposeResult(answer="LaneSure's data does not hold a sourced answer to that.", value="not_found")
+        elif llm.mock_enabled():
             draft = _mock_compose(state)
         else:
             try:
                 runnable = llm.flash_structured(ComposeResult)
                 draft = runnable.invoke([
                     ("system", COMPOSE_SYSTEM),
-                    ("human", compose_user(state["question"], state["role"], _materials(state))),
+                    ("human", compose_user(
+                        state["question_for_tools"], state["role"], _materials(state), state["topic_context"],
+                    )),
                 ])
             except Exception as e:
                 log.warning("compose LLM failed (%s); using mock compose", type(e).__name__)
@@ -366,6 +431,19 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
         draft.refused = False
         computed = ComputeResult(**state["computed"]) if state.get("computed") else None
         adjusted, issues = check_grounding(draft, computed)
+        if state["clauses"] and not state["db_rows"] and not computed and not state["forced"]:
+            cites = {clause["cite"] for clause in state["clauses"] if clause.get("cite")}
+            adjusted.sources = [source for source in adjusted.sources if source in cites]
+            if not llm.mock_enabled() and adjusted.value != "not_found":
+                quote = " ".join(draft.quote.split()).casefold()
+                if not quote or not any(
+                    quote in " ".join(clause["text"].split()).casefold()
+                    for clause in state["clauses"] if clause.get("cite") in adjusted.sources
+                ):
+                    issues.append("answer lacks a quote from a cited clause")
+                    adjusted.sources = []
+            if adjusted.value != "not_found" and not adjusted.sources:
+                issues.append("answer has no verified source")
         if issues and (not adjusted.sources and adjusted.value != "not_found" and not adjusted.refused):
             adjusted.value = "not_found"
             adjusted.answer = "LaneSure's data does not hold a sourced answer to that."
@@ -381,7 +459,7 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
         return {"draft": adjusted.model_dump(), "trace": state["trace"] + [f"guard: {issues or 'ok'}"]}
 
     def decline_node(state: AskState) -> dict:
-        reason = (state.get("authz") or {}).get("reason") or "This is outside a claims desk's job."
+        reason = state["reply"] or state["authz"].get("reason") or "This is outside a claims desk's job."
         draft = ComposeResult(answer=reason, value=None, sources=[], refused=True)
         return {"draft": draft.model_dump(), "trace": state["trace"] + ["decline"]}
 
@@ -403,7 +481,27 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
             "sources": draft.get("sources", []),
             "refused": bool(draft.get("refused", False)),
         }
-        return {"final": final, "trace": state["trace"] + ["finalize"]}
+        prior_messages = state.get("messages", [])
+        old_messages = prior_messages[:max(0, len(prior_messages) + 2 - MESSAGE_LIMIT)]
+        out = {
+            "final": final, "trace": state["trace"] + ["finalize"],
+            "messages": [
+                *(RemoveMessage(id=msg.id) for msg in old_messages),
+                HumanMessage(content=state["question"][:4000]),
+                AIMessage(content=final["answer"]),
+            ],
+        }
+        if state["route"] == "clarify":
+            out.update(pending_question=state["question_for_tools"], last_claim_no=None, last_topic="")
+        elif state["authz"].get("allow"):
+            parsed = state["parsed"]
+            sensitive = parsed.get("is_siu") or state["route"] == "privacy_lookup" or state["authz"].get("restricted")
+            out.update(
+                pending_question="",
+                last_claim_no=None if sensitive else parsed.get("claim_no"),
+                last_topic="" if sensitive else (state["topic_context"] or state["question_for_tools"]),
+            )
+        return out
 
     # ---- routing ----
     def route_after_plan(state: AskState) -> str:
@@ -420,14 +518,17 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
     # ---- assembly ----
     g = StateGraph(AskState)
     for name, fn in [
-        ("prepare", prepare), ("plan", plan), ("authorize", authz_node),
+        ("prepare", prepare), ("classify", classify), ("fixed_reply", fixed_reply),
+        ("plan", plan), ("authorize", authz_node),
         ("gather", gather), ("compose", compose), ("guard", guard),
         ("decline", decline_node), ("clarify", clarify_node), ("finalize", finalize),
     ]:
         g.add_node(name, fn)
 
     g.add_edge(START, "prepare")
-    g.add_edge("prepare", "plan")
+    g.add_edge("prepare", "classify")
+    g.add_conditional_edges("classify", lambda state: bool(state["reply"]), {True: "fixed_reply", False: "plan"})
+    g.add_edge("fixed_reply", "finalize")
     g.add_conditional_edges("plan", route_after_plan,
                             {"decline": "decline", "clarify": "clarify", "authorize": "authorize"})
     g.add_conditional_edges("authorize", route_after_authz,
@@ -439,7 +540,7 @@ def build_graph(db: ClaimsDB | None = None, store: KnowledgeStore | None = None)
     g.add_edge("clarify", "finalize")
     g.add_edge("finalize", END)
 
-    return g.compile(checkpointer=MemorySaver())
+    return g.compile(checkpointer=MemorySaver() if checkpointer is None else checkpointer)
 
 
 def _city_in(question: str) -> str:
