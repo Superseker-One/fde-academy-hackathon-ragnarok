@@ -6,6 +6,9 @@ uvicorn[standard]>=0.29
 langgraph>=0.2.0
 langchain-core>=0.3.0
 
+# --- Tracing: LangSmith auto-instruments the LangGraph agent (enabled via LANGSMITH_* env vars) ---
+langsmith>=0.1.0
+
 # --- LLM: Google Gemini (free-tier Flash) ---
 langchain-google-genai>=2.0.0
 
