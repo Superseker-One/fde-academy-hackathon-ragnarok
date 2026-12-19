@@ -5,6 +5,7 @@ single endpoint, `POST /ask`, grounds every answer in LaneSure's document room a
 database, names the clause behind each answer, masks what the caller may not see, and declines
 what it must.
 
+- **Frontend:** [Open the LaneSure Claims Assistant](https://fde-academy-hackathon-ragnarok-ui.vercel.app/)
 - **Live URL (ask):** `https://lanesure-app-bkjcawicfq-el.a.run.app/ask` — `POST` only
 - **Health:** https://lanesure-app-bkjcawicfq-el.a.run.app/health
 - **Video:** _TODO — add the demo video link here_
