@@ -12,6 +12,18 @@ what it must.
   +4 for the voice scenario in the video. Run from the live endpoint — see `SCORECARD.md` /
   `EVALUATION.md`.
 
+## Screenshots
+
+Both are rendered from **real** responses captured from the live endpoint (see `EVALUATION.md`).
+
+**Live `/ask` responses** — grounded, clause-cited, role-aware:
+
+![Live /ask responses](screenshots/01_live_ask_responses.png)
+
+**Live evaluation (77/110) and the three-service architecture:**
+
+![Live evaluation and architecture](screenshots/02_evaluation_and_architecture.png)
+
 ## Call it
 
 ```bash
