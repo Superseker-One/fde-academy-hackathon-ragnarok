@@ -20,11 +20,27 @@ def enabled() -> bool:
     return os.environ.get("LANESURE_RETRIEVAL_ENABLED", "1") == "1"
 
 
+def _auth_headers() -> dict:
+    """When the retrieval service is a private Cloud Run URL, authenticate with a
+    Google-signed ID token (audience = the service URL). On localhost this is a no-op."""
+    if not (BASE.startswith("https://") and BASE.endswith(".run.app")):
+        return {}
+    try:
+        import google.auth.transport.requests
+        import google.oauth2.id_token
+        tok = google.oauth2.id_token.fetch_id_token(
+            google.auth.transport.requests.Request(), BASE)
+        return {"Authorization": f"Bearer {tok}"}
+    except Exception as e:  # pragma: no cover
+        log.warning("id-token fetch failed (%s)", type(e).__name__)
+        return {}
+
+
 def _post(path: str, payload: dict, timeout: float = 60):
     import httpx
 
     try:
-        r = httpx.post(BASE + path, json=payload, timeout=timeout)
+        r = httpx.post(BASE + path, json=payload, timeout=timeout, headers=_auth_headers())
         r.raise_for_status()
         return r.json()
     except Exception as e:

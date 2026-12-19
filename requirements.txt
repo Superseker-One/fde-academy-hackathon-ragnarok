@@ -20,3 +20,7 @@ mcp==1.30.0
 # --- Models / config ---
 pydantic>=2.6
 python-dotenv>=1.0
+
+# --- GCP: ID tokens for calling the private retrieval service on Cloud Run ---
+google-auth>=2.30
+requests>=2.31

@@ -1,0 +1,18 @@
+# Build context hygiene — keep secrets, venvs and bulk out of the image
+.git
+.venv
+venv
+**/__pycache__
+*.pyc
+*.log
+.env
+**/.env
+.mcp_tokens.json
+answers.jsonl
+# The app only needs the claims DB (ClaimsDB ownership checks), not the document room
+data/documents
+integrations
+eval
+scenarios
+screenshots
+*.md

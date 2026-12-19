@@ -15,4 +15,14 @@ claims desk must not do.
   nothing private leaked, and `refused: true` on everything a desk must decline.
 - Every answer within 60 seconds through `POST /ask`.
 
-_TODO: fill in target scorecard and measured retrieval once ingestion lands._
+## Scope delivered
+- Single `POST /ask` endpoint, live on Cloud Run, grounded in the full data room (OCR'd scans,
+  ASR'd calls, spreadsheets, the password-protected SIU file) and the read-only claims DB.
+- Role-aware answers: customers see only their own policies/claims; executives see all claims with
+  contact details masked and no SIU; managers see everything including fraud/SIU.
+- Deterministic payable calculation, provenance that names the deciding clause, and refusals for
+  anything a desk must decline.
+
+## Measured
+- **77 / 110** on the kit scorer, run against the live endpoint (L1 7/7, L2 24/28, L3 30/51,
+  L4 16/24), plus up to +4 for the voice scenario. See `SCORECARD.md` and `EVALUATION.md`.

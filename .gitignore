@@ -16,3 +16,4 @@ answers.jsonl
 
 # Local MCP bearer tokens (dev)
 .mcp_tokens.json
+answers_*.jsonl

@@ -1,3 +1,4 @@
 # Team
 
-_TODO — who built what (for teams of two)._
+Solo submission — built end to end by one person (agent, deterministic tool layer, the MCP and
+retrieval sidecars, and the Cloud Run deployment).

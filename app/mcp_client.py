@@ -28,25 +28,31 @@ def enabled() -> bool:
     return os.environ.get("LANESURE_MCP_ENABLED", "1") == "1"
 
 
-def _run(coro):
-    """Run an async coroutine from our sync graph nodes, whether or not a loop runs."""
-    try:
-        return asyncio.run(coro)
-    except RuntimeError:
-        # A loop is already running in this thread; use a separate thread + loop.
-        box: dict = {}
+def _run(factory):
+    """Run an async coroutine from our sync graph nodes, whether or not the caller
+    thread already has a running loop (it does under FastAPI/uvicorn on Cloud Run).
 
-        def worker():
-            loop = asyncio.new_event_loop()
-            try:
-                box["result"] = loop.run_until_complete(coro)
-            finally:
-                loop.close()
+    `factory` is a zero-arg callable returning a FRESH coroutine, so each attempt gets
+    an unawaited coroutine. We always use a dedicated thread with its own event loop,
+    which is safe regardless of the caller's loop state.
+    """
+    box: dict = {}
 
-        t = threading.Thread(target=worker)
-        t.start()
-        t.join()
-        return box.get("result")
+    def worker():
+        loop = asyncio.new_event_loop()
+        try:
+            box["result"] = loop.run_until_complete(factory())
+        except BaseException as e:  # propagate to _call for graceful fallback
+            box["error"] = e
+        finally:
+            loop.close()
+
+    t = threading.Thread(target=worker)
+    t.start()
+    t.join()
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
 
 
 async def _acall(role: str, caller_id: str, tool: str, args: dict):
@@ -64,7 +70,7 @@ async def _acall(role: str, caller_id: str, tool: str, args: dict):
 
 def _call(role: str, caller_id: str, tool: str, args: dict):
     try:
-        return _run(_acall(role, caller_id, tool, args))
+        return _run(lambda: _acall(role, caller_id, tool, args))
     except Exception as e:  # unreachable server, transport error, etc.
         log.warning("MCP %s failed (%s); falling back to local path", tool, type(e).__name__)
         return None
