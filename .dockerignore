@@ -1,5 +1,7 @@
 # Build context hygiene — keep secrets, venvs and bulk out of the image
 .git
+.github
+gha-creds-*.json
 .venv
 venv
 **/__pycache__

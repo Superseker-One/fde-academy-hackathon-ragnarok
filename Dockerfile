@@ -8,6 +8,7 @@ RUN pip install -r requirements.txt
 
 COPY . .
 
-# Cloud Run provides $PORT (default 8080); fall back to 8000 locally.
+# Cloud Run provides $PORT. Use 8080 when running this image locally.
+ENV PORT=8080
 EXPOSE 8080
-CMD exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}
+CMD ["python", "-m", "app.main"]

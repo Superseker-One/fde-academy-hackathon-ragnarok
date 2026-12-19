@@ -3,8 +3,10 @@ fastapi>=0.110
 uvicorn[standard]>=0.29
 
 # --- Agent / graph ---
-langgraph>=0.2.0
+langgraph>=1.0,<2
+langgraph-checkpoint-postgres>=3.3,<4
 langchain-core>=0.3.0
+psycopg[binary,pool]>=3.2,<4
 
 # --- Tracing: LangSmith auto-instruments the LangGraph agent (enabled via LANGSMITH_* env vars) ---
 langsmith>=0.1.0

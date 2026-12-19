@@ -3,8 +3,10 @@ LangGraph state. Keeping these in one place makes every node's inputs/outputs ex
 """
 from __future__ import annotations
 
-from typing import Any, Literal, Optional, TypedDict
+from typing import Annotated, Any, Literal, Optional, TypedDict
 
+from langchain_core.messages import AnyMessage
+from langgraph.graph.message import add_messages
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -13,14 +15,14 @@ from pydantic import BaseModel, Field
 
 
 class User(BaseModel):
-    id: str
-    role: str
+    id: str = Field(max_length=128)
+    role: str = Field(max_length=64)
 
 
 class AskRequest(BaseModel):
     question: str
     user: User
-    conversation_id: Optional[str] = None
+    conversation_id: Optional[str] = Field(default=None, max_length=256)
 
 
 class AskResponse(BaseModel):
@@ -93,7 +95,8 @@ class ComposeResult(BaseModel):
     """What the answer writer (Flash) returns, before the output guard runs."""
 
     answer: str
-    value: Any = None
+    # A scalar short answer gives providers an explicit structured-output schema.
+    value: str | int | float | None = None
     sources: list[str] = Field(default_factory=list)
     quote: str = ""  # the verbatim words from MATERIALS the answer rests on (grounding check)
     refused: bool = False
@@ -110,9 +113,16 @@ class AskState(TypedDict, total=False):
     role: str
     caller_id: str
     conversation_id: Optional[str]
-    # carried across follow-ups (same conversation_id) via the checkpointer
+    # Conversation channels. Messages merge by ID; context fields retain their latest value.
+    messages: Annotated[list[AnyMessage], add_messages]
     last_claim_no: Optional[str]
+    last_topic: str
+    pending_question: str
     # working set
+    question_for_tools: str
+    topic_context: str
+    preflight: str
+    reply: str
     parsed: dict  # ParsedQuery.model_dump()
     as_of_date: Optional[str]
     wording_version: Optional[str]
