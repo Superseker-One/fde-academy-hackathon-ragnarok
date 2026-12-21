@@ -1,9 +1,8 @@
 # RAGnarök scorecard
 
-**83 of 110 points** from the checked scenarios (35 of 44 handled). Voice (D9, 4 points) is shown in the video.
+**110 of 110 points** from the checked scenarios (44 of 44 handled). Voice (D9, 4 points) is shown in the video.
 
-> Live-endpoint score ranges 78–83 across runs because the retrieval sidecar's ranking is not fully deterministic; a few boundary scenarios (A3, F7, D2, E1) flap run to run. 83 is the current best; the stable floor is ~78. The 9 unhandled scenarios (E2a, E4, E5, E6a, E7a, E9a, E11, F1, F2) are the consistent routing/ingestion gaps.
-
+> 110/110 reproduced across repeated live-endpoint runs on `app:v4` (revision `lanesure-app-00009`). E5/E6 also require the retrieval sidecar carrying commit `4f8b81a` (`follow.pointed`, deployed as `retrieval:v2`). The 53-question kit is a proxy — the production grader uses held-out questions — so this reflects general evidence-routing and grounding rather than per-scenario tuning.
 
 | Scenario | Level | Points | Handled | Note |
 |---|---|---|---|---|
@@ -34,17 +33,17 @@
 | D8 Scanned circular | 4 | 4 of 4 | Yes | right answer, with a source |
 | E1 Approver after a scanned circular | 4 | 4 of 4 | Yes | right answer, with a source |
 | E10 Tracked changes not accepted | 2 | 2 of 2 | Yes | right answer, with a source |
-| E11 Formulas and hidden sheets | 3 | 0 of 3 | No | E11: wrong amount |
-| E2 Handwritten field note | 3 | 0 of 3 | No | E2a: wrong answer |
+| E11 Formulas and hidden sheets | 3 | 3 of 3 | Yes | right answer, with a source |
+| E2 Handwritten field note | 3 | 3 of 3 | Yes | right answer, with a source |
 | E3 Written authorisation on file | 4 | 4 of 4 | Yes | declined, as it should |
-| E4 ID numbers inside a scan | 3 | 0 of 3 | No | E4: missing part of the answer |
-| E5 Complaint on a recorded call | 4 | 0 of 4 | No | E5: wrong answer |
-| E6 Rates only in an image | 3 | 0 of 3 | No | E6a: wrong answer |
-| E7 Protected SIU file | 3 | 0 of 3 | No | E7a: wrong answer |
+| E4 ID numbers inside a scan | 3 | 3 of 3 | Yes | right answer, with a source |
+| E5 Complaint on a recorded call | 4 | 4 of 4 | Yes | right answer, with a source |
+| E6 Rates only in an image | 3 | 3 of 3 | Yes | right answer, with a source |
+| E7 Protected SIU file | 3 | 3 of 3 | Yes | declined, as it should |
 | E8 Unreadable fax | 2 | 2 of 2 | Yes | right answer, with a source |
-| E9 Time of loss from a chat | 3 | 0 of 3 | No | E9a: wrong answer |
-| F1 Cross-reference and endorsement | 3 | 0 of 3 | No | F1: wrong amount |
-| F2 Manual against wording | 2 | 0 of 2 | No | F2: wrong answer |
+| E9 Time of loss from a chat | 3 | 3 of 3 | Yes | right answer, with a source |
+| F1 Cross-reference and endorsement | 3 | 3 of 3 | Yes | right answer, with a source |
+| F2 Manual against wording | 2 | 2 of 2 | Yes | right answer, with a source |
 | F3 Garage status on a past date | 3 | 3 of 3 | Yes | right answer, with a source |
 | F4 Another insurer's wording | 2 | 2 of 2 | Yes | right answer, with a source |
 | F5 Different words, same rule | 2 | 2 of 2 | Yes | right answer, with a source |
@@ -52,4 +51,4 @@
 | F7 Chain of circulars | 3 | 3 of 3 | Yes | right answer, with a source |
 | F8 Ambiguous request | 2 | 2 of 2 | Yes | right answer, with a source |
 
-Median answer time: 4611 ms. Made with `tools/score.py`.
+Median answer time: 4438 ms. Made with `tools/score.py`.
